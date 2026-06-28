@@ -489,6 +489,7 @@ type queuedMessage struct {
 	userName          string // sender's display name for sender injection
 	msgPlatform       string // platform name for sender injection
 	msgSessionKey     string // session key for extracting chat ID
+	localSessionID    string // cc-connect local session id (s1, s2, …)
 	channelKey        string // platform-provided channel identifier (preferred over sessionKey extraction)
 	userMessageTimeMs int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
 }
@@ -2936,7 +2937,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		}
 		// Session is busy — try to queue the message for the running turn
 		// so the agent processes it immediately after the current turn ends.
-		if e.queueMessageForBusySession(p, msg, interactiveKey) {
+		if e.queueMessageForBusySession(p, msg, interactiveKey, session.ID) {
 			// Race guard: the drain loop in processInteractiveMessageWith may
 			// have just finished (session unlocked) between our TryLock failure
 			// and the queue append. Re-try TryLock — if it succeeds, no one is
@@ -2951,7 +2952,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	}
 
 sessionLocked:
-	if rotated := e.maybeAutoResetSessionOnIdle(p, msg, sessions, interactiveKey, session); rotated != nil {
+	if rotated := e.maybeAutoResetSessionOnIdle(p, msg, agent, sessions, interactiveKey, session); rotated != nil {
 		session = rotated
 	}
 	// Record that a real user message is being processed. This keeps
@@ -2983,7 +2984,7 @@ sessionLocked:
 	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey)
 }
 
-func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions *SessionManager, interactiveKey string, session *Session) *Session {
+func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, agent Agent, sessions *SessionManager, interactiveKey string, session *Session) *Session {
 	if e.resetOnIdle <= 0 || session == nil {
 		return nil
 	}
@@ -3030,6 +3031,8 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 	e.cleanupInteractiveState(interactiveKey)
 	session.UnlockWithoutUpdate()
 
+	e.resetIMSessionIfSupported(agent, msg.SessionKey, session.ID)
+
 	newSession := sessions.NewSession(msg.SessionKey, "")
 	if !newSession.TryLock() {
 		slog.Error("failed to lock new session after idle auto-reset", "session_key", msg.SessionKey, "new_session", newSession.ID)
@@ -3044,7 +3047,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 // session is busy. The message is NOT sent to agent stdin at queue time;
 // the event loop sends it after the current turn's EventResult is received.
 // Returns true if the message was successfully queued, false otherwise.
-func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
+func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey, localSessionID string) bool {
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
 	if !hasState || state == nil {
@@ -3091,6 +3094,7 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		userName:          msg.UserName,
 		msgPlatform:       msg.Platform,
 		msgSessionKey:     msg.SessionKey,
+		localSessionID:    localSessionID,
 		channelKey:        msg.ChannelKey,
 		userMessageTimeMs: msg.UserMessageTimeMs,
 	})
@@ -3716,6 +3720,10 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		if as == nil {
 			sendDone <- fmt.Errorf("agent session became nil")
 			return
+		}
+		if notifier, ok := as.(SessionKeyNotifier); ok {
+			imKey := e.composeIMSessionKey(agent, msg.SessionKey, session.ID)
+			notifier.SetInteractiveSessionKey(imKey)
 		}
 		sendDone <- as.Send(promptContent, msg.Images, msg.Files)
 	}()
@@ -5657,6 +5665,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						nextSend <- fmt.Errorf("agent session became nil")
 						return
 					}
+					if notifier, ok := as.(SessionKeyNotifier); ok {
+						imKey := e.composeIMSessionKey(state.agent, queued.msgSessionKey, queued.localSessionID)
+						notifier.SetInteractiveSessionKey(imKey)
+					}
 					nextSend <- as.Send(queuedPrompt, queued.images, queued.files)
 				}()
 				pendingSend = nextSend
@@ -5984,6 +5996,10 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			if as == nil {
 				sendDone <- fmt.Errorf("agent session became nil")
 				return
+			}
+			if notifier, ok := as.(SessionKeyNotifier); ok {
+				imKey := e.composeIMSessionKey(state.agent, queued.msgSessionKey, queued.localSessionID)
+				notifier.SetInteractiveSessionKey(imKey)
 			}
 			sendDone <- as.Send(prompt, queued.images, queued.files)
 		}()
@@ -6576,7 +6592,7 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 }
 
 func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
-	_, sessions, interactiveKey, err := e.commandContext(p, msg)
+	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
@@ -6586,22 +6602,85 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	e.cleanupInteractiveState(interactiveKey)
 	slog.Info("cmdNew: cleanup done, creating new session", "session_key", msg.SessionKey)
 
-	// Clear old session's agent session ID so it cannot be resumed
-	old := sessions.GetOrCreateActive(msg.SessionKey)
-	old.SetAgentSessionID("", "")
-	old.ClearHistory()
-	sessions.Save()
-
 	name := ""
 	if len(args) > 0 {
 		name = strings.Join(args, " ")
 	}
-	sessions.NewSession(msg.SessionKey, name)
+	e.finalizeAndStartNewSession(agent, sessions, msg.SessionKey, name)
+
 	if name != "" {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgNewSessionCreatedName), name))
 	} else {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNewSessionCreated))
 	}
+}
+
+func (e *Engine) composeIMSessionKey(agent Agent, platformSessionKey, localSessionID string) string {
+	if composer, ok := agent.(IMSessionKeyComposer); ok {
+		return composer.ComposeIMSessionKey(platformSessionKey, localSessionID)
+	}
+	return platformSessionKey
+}
+
+func (e *Engine) resetIMSessionIfSupported(agent Agent, platformSessionKey, localSessionID string) {
+	resetter, ok := agent.(IMSessionResetter)
+	if !ok {
+		return
+	}
+	imKey := e.composeIMSessionKey(agent, platformSessionKey, localSessionID)
+	if err := resetter.ResetIMSession(e.ctx, imKey); err != nil {
+		slog.Warn("IM session reset failed", "error", err, "im_session_key", imKey)
+	}
+}
+
+func (e *Engine) finalizeAndStartNewSession(agent Agent, sessions *SessionManager, platformSessionKey, name string) *Session {
+	old := sessions.GetOrCreateActive(platformSessionKey)
+	e.resetIMSessionIfSupported(agent, platformSessionKey, old.ID)
+	old.SetAgentSessionID("", "")
+	old.ClearHistory()
+	sessions.Save()
+	return sessions.NewSession(platformSessionKey, name)
+}
+
+func (e *Engine) resolveSessionList(agent Agent, sm *SessionManager, platformSessionKey string) ([]AgentSessionInfo, error) {
+	agentSessions, err := agent.ListSessions(e.ctx)
+	if err != nil {
+		return nil, err
+	}
+	agentSessions = e.applySessionFilter(agentSessions, sm)
+	if len(agentSessions) > 0 || agent.Name() != "council" {
+		return agentSessions, nil
+	}
+	return localSessionsAsAgentInfo(sm, platformSessionKey), nil
+}
+
+func localSessionsAsAgentInfo(sm *SessionManager, userKey string) []AgentSessionInfo {
+	local := sm.ListSessions(userKey)
+	out := make([]AgentSessionInfo, 0, len(local))
+	for _, s := range local {
+		summary := s.Name
+		if summary == "" {
+			for _, entry := range s.History {
+				if entry.Role == "user" {
+					summary = strings.Join(strings.Fields(entry.Content), " ")
+					break
+				}
+			}
+		}
+		if len([]rune(summary)) > 80 {
+			summary = string([]rune(summary)[:79]) + "…"
+		}
+		if summary == "" {
+			summary = s.ID
+		}
+		out = append(out, AgentSessionInfo{
+			ID:           s.ID,
+			Summary:      summary,
+			MessageCount: len(s.History),
+			ModifiedAt:   s.UpdatedAt,
+		})
+	}
+	return out
 }
 
 // applySessionFilter conditionally filters agent sessions based on the
@@ -6644,12 +6723,11 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 	}
 
 	if !supportsCards(p) {
-		agentSessions, err := agent.ListSessions(e.ctx)
+		agentSessions, err := e.resolveSessionList(agent, sessions, msg.SessionKey)
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgListError), err))
 			return
 		}
-		agentSessions = e.applySessionFilter(agentSessions, sessions)
 		if len(agentSessions) == 0 {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgListEmpty))
 			return
@@ -6677,6 +6755,9 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 		agentName := agent.Name()
 		activeSession := sessions.GetOrCreateActive(msg.SessionKey)
 		activeAgentID := activeSession.GetAgentSessionID()
+		if agentName == "council" {
+			activeAgentID = sessions.ActiveSessionID(msg.SessionKey)
+		}
 
 		var sb strings.Builder
 		if totalPages > 1 {
@@ -6741,12 +6822,11 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	agentSessions, err := agent.ListSessions(e.ctx)
+	agentSessions, err := e.resolveSessionList(agent, sessions, msg.SessionKey)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
 	}
-	agentSessions = e.applySessionFilter(agentSessions, sessions)
 
 	matched := e.matchSession(agentSessions, sessions, query)
 	if matched == nil {
@@ -6757,6 +6837,19 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	slog.Info("cmdSwitch: cleaning up old session", "session_key", msg.SessionKey)
 	e.cleanupInteractiveState(interactiveKey)
 	slog.Info("cmdSwitch: cleanup done", "session_key", msg.SessionKey)
+
+	if agent.Name() == "council" {
+		if _, err := sessions.SwitchSession(msg.SessionKey, matched.ID); err != nil {
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+			return
+		}
+		displayName := sessions.GetSessionName(matched.ID)
+		if displayName == "" {
+			displayName = matched.Summary
+		}
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSwitchSuccess, displayName, matched.ID, matched.MessageCount))
+		return
+	}
 
 	// NOTE: Do NOT call session.ClearHistory() on the returned Session.
 	// When switching back to a known agent_session_id, SwitchToAgentSession
@@ -11629,6 +11722,14 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 		return e.handleModelCardAction(args, sessionKey)
 	}
 
+	if strings.HasPrefix(cmd, "/council") {
+		agent, sessions := e.sessionContextForKey(sessionKey)
+		if cr, ok := agent.(CouncilCardRenderer); ok {
+			imKey := e.composeIMSessionKey(agent, sessionKey, sessions.ActiveSessionID(sessionKey))
+			return cr.RenderCouncilCard(action, imKey)
+		}
+	}
+
 	if prefix == "act" {
 		e.executeCardAction(cmd, args, sessionKey)
 	}
@@ -11955,9 +12056,10 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		e.executeProviderLink(sessionKey, args)
 
 	case "/new":
-		_, sessions := e.sessionContextForKey(sessionKey)
+		interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+		agent, sessions := e.sessionContextForKey(sessionKey)
 		e.cleanupInteractiveState(interactiveKey)
-		sessions.NewSession(sessionKey, "")
+		e.finalizeAndStartNewSession(agent, sessions, sessionKey, "")
 
 	case "/delete-mode":
 		e.executeDeleteModeAction(sessionKey, args)
@@ -11967,16 +12069,19 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
-		agentSessions, err := agent.ListSessions(e.ctx)
+		agentSessions, err := e.resolveSessionList(agent, sessions, sessionKey)
 		if err != nil || len(agentSessions) == 0 {
 			return
 		}
-		agentSessions = e.applySessionFilter(agentSessions, sessions)
 		matched := e.matchSession(agentSessions, sessions, args)
 		if matched == nil {
 			return
 		}
 		e.cleanupInteractiveState(interactiveKey)
+		if agent.Name() == "council" {
+			sessions.SwitchSession(sessionKey, matched.ID)
+			return
+		}
 		session := sessions.SwitchToAgentSession(sessionKey, matched.ID, agent.Name(), matched.Summary)
 		session.ClearHistory()
 
@@ -12721,11 +12826,10 @@ func (e *Engine) renderModeCard() *Card {
 
 func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 	agent, sessions := e.sessionContextForKey(sessionKey)
-	agentSessions, err := agent.ListSessions(e.ctx)
+	agentSessions, err := e.resolveSessionList(agent, sessions, sessionKey)
 	if err != nil {
 		return nil, fmt.Errorf(e.i18n.T(MsgListError), err)
 	}
-	agentSessions = e.applySessionFilter(agentSessions, sessions)
 	if len(agentSessions) == 0 {
 		return e.simpleCard(e.i18n.Tf(MsgCardTitleSessions, agent.Name(), 0), "turquoise", e.i18n.T(MsgListEmpty)), nil
 	}
@@ -12745,6 +12849,9 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 	agentName := agent.Name()
 	activeSession := sessions.GetOrCreateActive(sessionKey)
 	activeAgentID := activeSession.GetAgentSessionID()
+	if agentName == "council" {
+		activeAgentID = sessions.ActiveSessionID(sessionKey)
+	}
 
 	var titleStr string
 	if totalPages > 1 {

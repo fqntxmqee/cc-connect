@@ -8348,8 +8348,8 @@ func TestQueueMessageForBusySession_FIFODequeue(t *testing.T) {
 	msg1 := &Message{SessionKey: key, Content: "msg1", ReplyCtx: "ctx-msg1"}
 	msg2 := &Message{SessionKey: key, Content: "msg2", ReplyCtx: "ctx-msg2"}
 
-	ok1 := e.queueMessageForBusySession(p, msg1, key)
-	ok2 := e.queueMessageForBusySession(p, msg2, key)
+	ok1 := e.queueMessageForBusySession(p, msg1, key, "s1")
+	ok2 := e.queueMessageForBusySession(p, msg2, key, "s1")
 
 	if !ok1 || !ok2 {
 		t.Fatal("expected both messages to be queued successfully")
@@ -9106,7 +9106,7 @@ func TestQueueMessageOverflow_DropsOldestAndReturnsfalse(t *testing.T) {
 	// Fill the queue to defaultMaxQueuedMessages (5).
 	for i := 0; i < defaultMaxQueuedMessages; i++ {
 		msg := &Message{SessionKey: key, Content: fmt.Sprintf("msg-%d", i), ReplyCtx: fmt.Sprintf("ctx-%d", i)}
-		ok := e.queueMessageForBusySession(p, msg, key)
+		ok := e.queueMessageForBusySession(p, msg, key, "s1")
 		if !ok {
 			t.Fatalf("expected msg-%d to be queued, got false", i)
 		}
@@ -9120,7 +9120,7 @@ func TestQueueMessageOverflow_DropsOldestAndReturnsfalse(t *testing.T) {
 
 	// The 6th message should be handled (returns true) but not queued — MsgQueueFull sent.
 	overflow := &Message{SessionKey: key, Content: "msg-overflow", ReplyCtx: "ctx-overflow"}
-	ok := e.queueMessageForBusySession(p, overflow, key)
+	ok := e.queueMessageForBusySession(p, overflow, key, "s1")
 	if !ok {
 		t.Fatal("expected 6th message to be handled (queue-full reply), got false")
 	}
@@ -9148,7 +9148,7 @@ func TestQueueMessage_NoState_ReturnsFalse(t *testing.T) {
 	e := newTestEngine()
 
 	msg := &Message{SessionKey: "nonexistent:key", Content: "hello"}
-	ok := e.queueMessageForBusySession(p, msg, "nonexistent:key")
+	ok := e.queueMessageForBusySession(p, msg, "nonexistent:key", "s1")
 	if ok {
 		t.Fatal("expected false when no interactive state exists")
 	}
@@ -9171,7 +9171,7 @@ func TestQueueMessage_DeadSession_ReturnsFalse(t *testing.T) {
 	e.interactiveMu.Unlock()
 
 	msg := &Message{SessionKey: key, Content: "hello"}
-	ok := e.queueMessageForBusySession(p, msg, key)
+	ok := e.queueMessageForBusySession(p, msg, key, "s1")
 	if ok {
 		t.Fatal("expected false for dead session")
 	}
@@ -9196,7 +9196,7 @@ func TestQueueMessage_NilAgentSession_DuringStartup(t *testing.T) {
 	e.interactiveMu.Unlock()
 
 	msg := &Message{SessionKey: key, Content: "queued during startup", ReplyCtx: "ctx-startup"}
-	ok := e.queueMessageForBusySession(p, msg, key)
+	ok := e.queueMessageForBusySession(p, msg, key, "s1")
 	if !ok {
 		t.Fatal("expected true: messages should be queueable during session startup")
 	}
@@ -14827,8 +14827,9 @@ func TestMaybeAutoResetSessionOnIdle_UsesLastUserActivity(t *testing.T) {
 
 	p := &stubPlatformEngine{n: "test"}
 	msg := &Message{SessionKey: "sk", ReplyCtx: "ctx"}
+	agent := &stubAgent{}
 
-	rotated := e.maybeAutoResetSessionOnIdle(p, msg, sm, "ws:sk", session)
+	rotated := e.maybeAutoResetSessionOnIdle(p, msg, agent, sm, "ws:sk", session)
 	if rotated == nil {
 		t.Fatal("expected idle reset to fire because LastUserActivity is 35min ago, but it did not")
 	}
@@ -14853,8 +14854,9 @@ func TestMaybeAutoResetSessionOnIdle_NotFiredWhenUserActivityRecent(t *testing.T
 
 	p := &stubPlatformEngine{n: "test"}
 	msg := &Message{SessionKey: "sk2", ReplyCtx: "ctx"}
+	agent := &stubAgent{}
 
-	rotated := e.maybeAutoResetSessionOnIdle(p, msg, sm, "ws:sk2", session)
+	rotated := e.maybeAutoResetSessionOnIdle(p, msg, agent, sm, "ws:sk2", session)
 	if rotated != nil {
 		t.Fatal("expected no idle reset because LastUserActivity is only 5min ago")
 	}

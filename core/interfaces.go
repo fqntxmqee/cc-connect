@@ -560,6 +560,27 @@ type AgentSessionCanceller interface {
 	CancelTurn() error
 }
 
+// SessionKeyNotifier allows HTTP-backed agent sessions to receive the active
+// interactive session key before Send (e.g. llm-council IM mapping).
+type SessionKeyNotifier interface {
+	SetInteractiveSessionKey(sessionKey string)
+}
+
+// IMSessionKeyComposer builds backend IM session keys from platform and local session ids.
+type IMSessionKeyComposer interface {
+	ComposeIMSessionKey(platformSessionKey, localSessionID string) string
+}
+
+// IMSessionResetter clears remote IM/backend session state (e.g. llm-council unbind).
+type IMSessionResetter interface {
+	ResetIMSession(ctx context.Context, imSessionKey string) error
+}
+
+// CouncilCardRenderer renders in-place Feishu cards for nav:/council/* actions.
+type CouncilCardRenderer interface {
+	RenderCouncilCard(action, sessionKey string) *Card
+}
+
 // CommandProvider is an optional interface for agents that expose custom slash
 // commands via local files (e.g. .claude/commands/*.md). The engine scans the
 // returned directories for *.md files and registers them as slash commands.
